@@ -2039,6 +2039,65 @@ class TestModels(unittest.TestCase):
             ],
         )
 
+    def test_plamo3_keeps_bfloat16_with_float16_quantization_scales(self):
+        from mlx_lm.models import plamo3
+
+        args = plamo3.ModelArgs(
+            model_type="plamo3",
+            hidden_size=64,
+            num_hidden_layers=2,
+            intermediate_size=128,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=128,
+            vocab_size=100,
+            window_size=8,
+            sliding_window_pattern=2,
+        )
+        model = plamo3.Model(args)
+        model.set_dtype(mx.bfloat16)
+        nn.quantize(model, group_size=32, bits=4)
+        model.eval()
+        for _, module in model.named_modules():
+            if isinstance(module, nn.QuantizedLinear):
+                module.scales = module.scales.astype(mx.float16)
+                module.biases = module.biases.astype(mx.float16)
+
+        prompt = mx.array([[1, 2, 3]])
+        cache = model.make_cache()
+        swiglu = plamo3.layers.swiglu
+        with mock.patch.object(plamo3.layers, "swiglu", wraps=swiglu) as activation:
+            hidden = model.model(prompt, cache=cache)
+        self.assertEqual(hidden.dtype, mx.bfloat16)
+        for call in activation.call_args_list:
+            self.assertEqual([a.dtype for a in call.args], [mx.bfloat16] * 2)
+
+        # Single-token decode takes the fused QK-norm/RoPE kernel only when the
+        # projection output matches the norm weights' dtype.
+        kernel = plamo3.layers.qk_norm_rope_kernel
+        if kernel is None or mx.default_device() != mx.gpu:
+            return
+        with mock.patch.object(
+            plamo3.layers, "qk_norm_rope_kernel", wraps=kernel
+        ) as fused:
+            decoded = model.model(mx.array([[4]]), cache=cache)
+            mx.eval(decoded)
+        self.assertTrue(fused.called)
+        self.assertEqual(decoded.dtype, mx.bfloat16)
+
+        model.train()
+        reference_cache = model.make_cache()
+        model.model(prompt, cache=reference_cache)
+        reference = model.model(mx.array([[4]]), cache=reference_cache)
+        self.assertTrue(
+            mx.allclose(
+                decoded.astype(mx.float32),
+                reference.astype(mx.float32),
+                atol=5e-2,
+                rtol=5e-2,
+            )
+        )
+
     def test_plamo3_yarn(self):
         from mlx_lm.models import plamo3
 
